@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
@@ -49,11 +51,9 @@ class _VendasRealizadasViewState extends State<VendasRealizadasView> {
   Stream<List<QueryDocumentSnapshot<Map<String, dynamic>>>>? _stream;
   String? _erroPerfil;
   String? _uidConsulta;
+  late final StreamSubscription<User?> _sessao;
+  int _versaoPerfil = 0;
   String _periodo = 'dia';
-  String? _funcionario;
-  String? _pagamento;
-  final _busca = TextEditingController();
-  String _buscaCliente = '';
   String tipoUsuario = '';
   String nomeUsuario = '';
   String _nomeAtendentePerfil = '';
@@ -68,25 +68,32 @@ class _VendasRealizadasViewState extends State<VendasRealizadasView> {
   void initState() {
     super.initState();
     _intervalo = _intervaloRapido(_periodo);
-    _carregarPerfil();
+    _sessao = FirebaseAuth.instance.authStateChanges().listen((_) {
+      if (mounted && !_saindo) _carregarPerfil();
+    });
   }
 
   @override
   void dispose() {
-    _busca.dispose();
+    _sessao.cancel();
     super.dispose();
   }
 
   Future<void> _carregarPerfil() async {
     final uid = user?.uid;
-    if (uid == null) {
-      if (mounted)
-        setState(
-          () => _erroPerfil = 'Entre novamente para carregar suas vendas.',
-        );
-      return;
-    }
-    if (_erroPerfil != null) setState(() => _erroPerfil = null);
+    final versao = ++_versaoPerfil;
+    setState(() {
+      _uidConsulta = null;
+      _stream = null;
+      tipoUsuario = '';
+      nomeUsuario = '';
+      _nomeAtendentePerfil = '';
+      _erroPerfil = uid == null
+          ? 'Entre novamente para carregar suas vendas.'
+          : null;
+    });
+    if (uid == null) return;
+
     try {
       final dados =
           (await FirebaseFirestore.instance
@@ -94,21 +101,30 @@ class _VendasRealizadasViewState extends State<VendasRealizadasView> {
                   .doc(uid)
                   .get())
               .data();
-      if (!mounted || _saindo || user?.uid != uid) return;
+      if (!mounted || _saindo || user?.uid != uid || versao != _versaoPerfil) {
+        return;
+      }
       final tipo = _campo(dados?['tipo'], 'funcionario');
+      final login = dados?['nomeUsuario'];
+      if (login is! String || login.trim().isEmpty) {
+        setState(() {
+          _erroPerfil =
+              'O perfil precisa ter um nome de usuário cadastrado para localizar as vendas.';
+        });
+        return;
+      }
       setState(() {
         tipoUsuario = tipo;
         nomeUsuario = _campo(dados?['nome']);
-        final nomeAtendente = _campo(dados?['nomeUsuario']);
-        _nomeAtendentePerfil = nomeAtendente.isEmpty
-            ? nomeUsuario
-            : nomeAtendente;
+        _nomeAtendentePerfil = login;
         _uidConsulta = uid;
-        _stream = _consultarVendas(_intervalo);
+        _stream = _consultarVendas(_intervalo, login);
       });
     } catch (erro) {
       debugPrint('Vendas realizadas • perfil: $erro');
-      if (!mounted || _saindo) return;
+      if (!mounted || _saindo || user?.uid != uid || versao != _versaoPerfil) {
+        return;
+      }
       setState(() => _erroPerfil = 'Não foi possível carregar seu perfil.');
     }
   }
@@ -144,12 +160,12 @@ class _VendasRealizadasViewState extends State<VendasRealizadasView> {
 
   Stream<List<QueryDocumentSnapshot<Map<String, dynamic>>>> _consultarVendas(
     DateTimeRange periodo,
+    String login,
   ) async* {
     final fim = periodo.end;
     final diaSeguinte = DateTime(fim.year, fim.month, fim.day + 1);
-    final Query<Map<String, dynamic>> base = tipoUsuario == 'admin'
-        ? _vendas
-        : _vendas.where('usuarioId', isEqualTo: _uidConsulta);
+    // O checkout grava o nomeUsuario selecionado no campo funcionario.
+    final base = _vendas.where('funcionario', isEqualTo: login);
     final consulta = base
         .where('dataVenda', isGreaterThanOrEqualTo: periodo.start)
         .where('dataVenda', isLessThan: diaSeguinte)
@@ -160,8 +176,7 @@ class _VendasRealizadasViewState extends State<VendasRealizadasView> {
       }
       return;
     } on FirebaseException catch (erro) {
-      if (tipoUsuario == 'admin' ||
-          erro.code != 'failed-precondition' ||
+      if (erro.code != 'failed-precondition' ||
           !(erro.message ?? '').toLowerCase().contains('index')) {
         rethrow;
       }
@@ -171,7 +186,7 @@ class _VendasRealizadasViewState extends State<VendasRealizadasView> {
     }
 
     // Enquanto o índice composto não estiver disponível, a consulta continua
-    // restrita ao UID e apenas o intervalo é aplicado localmente.
+    // restrita ao funcionário e apenas o intervalo é aplicado localmente.
     await for (final snapshot in base.snapshots()) {
       final docs =
           snapshot.docs.where((doc) {
@@ -204,8 +219,9 @@ class _VendasRealizadasViewState extends State<VendasRealizadasView> {
     setState(() {
       _periodo = periodo;
       _intervalo = intervalo;
-      if (_uidConsulta != null && (mudouIntervalo || atualizar)) {
-        _stream = _consultarVendas(intervalo);
+      final uid = _uidConsulta;
+      if (uid != null && user?.uid == uid && (mudouIntervalo || atualizar)) {
+        _stream = _consultarVendas(intervalo, _nomeAtendentePerfil);
       }
     });
   }
@@ -366,7 +382,10 @@ class _VendasRealizadasViewState extends State<VendasRealizadasView> {
       for (final forma in formas) {
         final nome = forma is Map
             ? _campo(
-                forma['forma'] ?? forma['tipo'] ?? forma['nome'] ?? forma['metodo'],
+                forma['forma'] ??
+                    forma['tipo'] ??
+                    forma['nome'] ??
+                    forma['metodo'],
               )
             : _campo(forma);
         if (nome.isNotEmpty) yield nome;
@@ -786,50 +805,42 @@ class _VendasRealizadasViewState extends State<VendasRealizadasView> {
   }
 
   Widget _conteudo() {
+    final lojaAtual = widget.lojaSelecionada.trim();
+    if (lojaAtual.isEmpty) {
+      return const Center(
+        child: Text('Selecione uma loja para ver suas vendas.'),
+      );
+    }
+
     return StreamBuilder<List<QueryDocumentSnapshot<Map<String, dynamic>>>>(
       stream: _stream,
       builder: (context, snapshot) {
+        final falhaConsulta = snapshot.error;
         final erro =
             _erroPerfil ??
-            (snapshot.hasError ? 'Não foi possível carregar as vendas.' : null);
+            (falhaConsulta is FirebaseException &&
+                    falhaConsulta.code == 'permission-denied'
+                ? 'O Firebase negou a leitura das vendas pelo funcionário.'
+                : snapshot.hasError
+                ? 'Não foi possível carregar as vendas.'
+                : null);
         final aguardando =
             erro == null &&
             (_stream == null ||
                 snapshot.connectionState == ConnectionState.waiting);
-        final docs = aguardando || erro != null
+        final docs = aguardando || erro != null || user?.uid != _uidConsulta
             ? const <QueryDocumentSnapshot<Map<String, dynamic>>>[]
             : snapshot.data ??
                   const <QueryDocumentSnapshot<Map<String, dynamic>>>[];
-        final funcionarios = <String, String>{};
-        final pagamentos = <String, String>{};
-        final exibidos = <QueryDocumentSnapshot<Map<String, dynamic>>>[];
-        final busca = _chave(_buscaCliente);
-        for (final doc in docs) {
-          final venda = doc.data();
-          final funcionario = _atendente(venda);
-          final chaveFuncionario = _chave(funcionario);
-          if (chaveFuncionario.isNotEmpty)
-            funcionarios.putIfAbsent(chaveFuncionario, () => funcionario);
-          var temPagamento = _pagamento == null;
-          for (final forma in _formasDaVenda(venda)) {
-            final chave = _chavePagamento(forma);
-            pagamentos.putIfAbsent(chave, () => forma);
-            if (chave == _pagamento) temPagamento = true;
-          }
-          if ((_funcionario == null || _funcionario == chaveFuncionario) &&
-              temPagamento &&
-              (busca.isEmpty || _chave(_cliente(venda, '')).contains(busca))) {
-            exibidos.add(doc);
-          }
-        }
+        final exibidos = docs
+            .where((doc) => _vendaDaSessaoELoja(doc.data(), lojaAtual))
+            .toList();
 
         return CustomScrollView(
           slivers: [
             SliverPadding(
               padding: const EdgeInsets.fromLTRB(16, 24, 16, 12),
-              sliver: SliverToBoxAdapter(
-                child: _filtros(funcionarios, pagamentos),
-              ),
+              sliver: SliverToBoxAdapter(child: _filtrosDeData()),
             ),
             if (!aguardando && erro == null)
               SliverPadding(
@@ -877,12 +888,10 @@ class _VendasRealizadasViewState extends State<VendasRealizadasView> {
                 padding: const EdgeInsets.symmetric(horizontal: 16),
                 sliver: SliverToBoxAdapter(
                   child: _cartao(
-                    Padding(
-                      padding: const EdgeInsets.all(16),
+                    const Padding(
+                      padding: EdgeInsets.all(16),
                       child: Text(
-                        docs.isEmpty
-                            ? 'Nenhuma venda no período selecionado.'
-                            : 'Nenhuma venda encontrada com esses filtros.',
+                        'Você não tem vendas nesta loja no período selecionado.',
                       ),
                     ),
                   ),
@@ -933,6 +942,23 @@ class _VendasRealizadasViewState extends State<VendasRealizadasView> {
     return caixa.isEmpty ? _campo(venda['loja']) : caixa;
   }
 
+  bool _mesmaLoja(String primeiro, String segundo) {
+    if (primeiro.trim().isEmpty || segundo.trim().isEmpty) return false;
+    final unidade = _unidadeDaLoja(segundo);
+    return unidade == null
+        ? _chave(primeiro) == _chave(segundo)
+        : _unidadeDaLoja(primeiro) == unidade;
+  }
+
+  bool _vendaDaSessaoELoja(Map<String, dynamic> venda, String loja) {
+    final uid = _uidConsulta;
+    return uid != null &&
+        uid == user?.uid &&
+        _nomeAtendentePerfil.isNotEmpty &&
+        venda['funcionario'] == _nomeAtendentePerfil &&
+        _mesmaLoja(_lojaDaVenda(venda), loja);
+  }
+
   String get _descricaoPeriodo {
     final inicio = _data.format(_intervalo.start);
     final fim = _data.format(_intervalo.end);
@@ -945,29 +971,11 @@ class _VendasRealizadasViewState extends State<VendasRealizadasView> {
   Widget _painelRelatorio(
     List<QueryDocumentSnapshot<Map<String, dynamic>>> exibidos,
   ) {
-    final uid = _uidConsulta;
-    final atendente = _chave(_nomeAtendentePerfil);
     final lojaAtual = widget.lojaSelecionada.trim();
-    final unidadeAtual = _unidadeDaLoja(lojaAtual);
-    final vendas = <Map<String, dynamic>>[];
-    if (uid != null &&
-        uid == user?.uid &&
-        atendente.isNotEmpty &&
-        lojaAtual.isNotEmpty) {
-      for (final doc in exibidos) {
-        final venda = doc.data();
-        if (venda['usuarioId'] != uid ||
-            _chave(_atendente(venda)) != atendente ||
-            _estaCancelada(venda)) {
-          continue;
-        }
-        final loja = _lojaDaVenda(venda);
-        final mesmaLoja = unidadeAtual == null
-            ? _chave(loja) == _chave(lojaAtual)
-            : _unidadeDaLoja(loja) == unidadeAtual;
-        if (mesmaLoja) vendas.add(venda);
-      }
-    }
+    final vendas = exibidos
+        .map((doc) => doc.data())
+        .where((venda) => !_estaCancelada(venda))
+        .toList();
 
     final total = vendas.fold<double>(
       0,
@@ -984,9 +992,7 @@ class _VendasRealizadasViewState extends State<VendasRealizadasView> {
             if (_nomeAtendentePerfil.isNotEmpty) Text(_nomeAtendentePerfil),
             Text(lojaAtual.isEmpty ? 'Selecione uma loja' : lojaAtual),
             Text(
-              atendente.isEmpty
-                  ? 'O perfil precisa ter um nome de funcionário cadastrado.'
-                  : '${vendas.length} venda(s) · ${_moeda.format(total)} com frete',
+              '${vendas.length} venda(s) · ${_moeda.format(total)} com frete',
               style: const TextStyle(color: _suave),
             ),
             const SizedBox(height: 8),
@@ -1004,214 +1010,226 @@ class _VendasRealizadasViewState extends State<VendasRealizadasView> {
     );
   }
 
-// Substitua o método _gerarRelatorioFuncionario inteiro por este.
-Future<void> _gerarRelatorioFuncionario(
-  List<Map<String, dynamic>> vendas,
-  String loja,
-) async {
-  final uid = _uidConsulta;
-  if (_ocupado ||
-      _gerandoRelatorio ||
-      vendas.isEmpty ||
-      uid == null ||
-      user?.uid != uid) {
-    return;
-  }
-
-  final funcionario = _nomeAtendentePerfil;
-  setState(() => _gerandoRelatorio = true);
-
-  try {
-    final periodo = _descricaoPeriodo;
-    final dataArquivo = DateFormat('yyyyMMdd');
-    final dataDetalhe = DateFormat('dd/MM/yyyy HH:mm');
-    final unidade = _unidadeDaLoja(loja) ?? 'loja';
-    final nomeArquivo = 'minhas_vendas_${unidade}_'
-        '${dataArquivo.format(_intervalo.start)}_'
-        '${dataArquivo.format(_intervalo.end)}.pdf';
-
-    const rotulos = {
-      'pix': 'pix',
-      'dinheiro': 'dinheiro',
-      'debito': 'débito',
-      'credito': 'crédito',
-    };
-
-    final totaisPorForma = <String, int>{};
-    final quantidadePorForma = <String, ({String nome, int vendas})>{};
-    final detalhes = <List<String>>[];
-    var totalProdutos = 0;
-    var totalFrete = 0;
-
-    int centavos(Object? valor) => (_valor(valor) * 100).round();
-
-    Map<String, int> lerValoresPorForma(Object? registros) {
-      final valores = <String, int>{};
-      if (registros is! List) return valores;
-
-      for (final pagamento in registros.whereType<Map>()) {
-        final forma = _chavePagamento(
-          _campo(
-            pagamento['forma'] ??
-                pagamento['tipo'] ??
-                pagamento['nome'] ??
-                pagamento['metodo'],
-          ),
-        );
-        final valor = centavos(pagamento['valor'] ?? pagamento['valorPago']);
-        if (forma.isEmpty || valor <= 0) continue;
-        valores.update(forma, (soma) => soma + valor, ifAbsent: () => valor);
-      }
-      return valores;
+  Future<void> _gerarRelatorioFuncionario(
+    List<Map<String, dynamic>> vendas,
+    String loja,
+  ) async {
+    final uid = _uidConsulta;
+    if (_ocupado ||
+        _gerandoRelatorio ||
+        vendas.isEmpty ||
+        uid == null ||
+        user?.uid != uid ||
+        !_mesmaLoja(loja, widget.lojaSelecionada) ||
+        !vendas.every((venda) => _vendaDaSessaoELoja(venda, loja))) {
+      return;
     }
 
-    for (final venda in vendas.reversed) {
-      final subtotal = centavos(venda['totalVenda']);
-      final frete = centavos(venda['frete']);
-      final totalVenda = subtotal + frete;
-      totalProdutos += subtotal;
-      totalFrete += frete;
+    final funcionario = _campo(_nomeAtendentePerfil, 'Usuário conectado');
+    setState(() => _gerandoRelatorio = true);
 
-      final formasVenda = <String, String>{};
-      for (final forma in _formasDaVenda(venda)) {
-        formasVenda.putIfAbsent(_chavePagamento(forma), () => forma);
+    try {
+      final periodo = _descricaoPeriodo;
+      final dataArquivo = DateFormat('yyyyMMdd');
+      final dataDetalhe = DateFormat('dd/MM/yyyy HH:mm');
+      final unidade = _unidadeDaLoja(loja) ?? 'loja';
+      final nomeArquivo =
+          'minhas_vendas_${unidade}_'
+          '${dataArquivo.format(_intervalo.start)}_'
+          '${dataArquivo.format(_intervalo.end)}.pdf';
+
+      const rotulos = {
+        'pix': 'pix',
+        'dinheiro': 'dinheiro',
+        'debito': 'débito',
+        'credito': 'crédito',
+      };
+
+      final totaisPorForma = <String, int>{};
+      final quantidadePorForma = <String, ({String nome, int vendas})>{};
+      final detalhes = <List<String>>[];
+      var totalProdutos = 0;
+      var totalFrete = 0;
+
+      int centavos(Object? valor) => (_valor(valor) * 100).round();
+
+      Map<String, int> lerValoresPorForma(Object? registros) {
+        final valores = <String, int>{};
+        if (registros is! List) return valores;
+
+        for (final pagamento in registros.whereType<Map>()) {
+          final forma = _chavePagamento(
+            _campo(
+              pagamento['forma'] ??
+                  pagamento['tipo'] ??
+                  pagamento['nome'] ??
+                  pagamento['metodo'],
+            ),
+          );
+          final valor = centavos(pagamento['valor'] ?? pagamento['valorPago']);
+          if (forma.isEmpty || valor <= 0) continue;
+          valores.update(forma, (soma) => soma + valor, ifAbsent: () => valor);
+        }
+        return valores;
       }
 
-      // Com uma única forma, o total da venda já está líquido do troco.
-      // Em pagamentos mistos, use o valor registrado de cada parcela.
-      final Map<String, int> valores;
-      if (formasVenda.length == 1) {
-        valores = {formasVenda.keys.single: totalVenda};
-      } else {
-        valores = lerValoresPorForma(venda['pagamentos']);
-        if (valores.isEmpty) {
-          valores.addAll(lerValoresPorForma(venda['formasPagamento']));
+      for (final venda in vendas.reversed) {
+        final subtotal = centavos(venda['totalVenda']);
+        final frete = centavos(venda['frete']);
+        final totalVenda = subtotal + frete;
+        totalProdutos += subtotal;
+        totalFrete += frete;
+
+        final formasVenda = <String, String>{};
+        for (final forma in _formasDaVenda(venda)) {
+          formasVenda.putIfAbsent(_chavePagamento(forma), () => forma);
         }
 
-        final soma = valores.values.fold<int>(0, (total, valor) => total + valor);
-        final excedente = soma - totalVenda;
-        if (excedente > 0) {
-          final dinheiro = valores['dinheiro'] ?? 0;
-          if (dinheiro >= excedente) {
-            valores['dinheiro'] = dinheiro - excedente;
-          } else {
-            // O registro não permite distribuir o valor com segurança.
-            valores.clear();
+        // Com uma única forma, o total da venda já está líquido do troco.
+        // Em pagamentos mistos, use o valor registrado de cada parcela.
+        final Map<String, int> valores;
+        if (formasVenda.length == 1) {
+          valores = {formasVenda.keys.single: totalVenda};
+        } else {
+          valores = lerValoresPorForma(venda['pagamentos']);
+          if (valores.isEmpty) {
+            valores.addAll(lerValoresPorForma(venda['formasPagamento']));
+          }
+
+          final soma = valores.values.fold<int>(
+            0,
+            (total, valor) => total + valor,
+          );
+          final excedente = soma - totalVenda;
+          if (excedente > 0) {
+            final dinheiro = valores['dinheiro'] ?? 0;
+            if (dinheiro >= excedente) {
+              valores['dinheiro'] = dinheiro - excedente;
+            } else {
+              // O registro não permite distribuir o valor com segurança.
+              valores.clear();
+            }
           }
         }
+
+        for (final entrada in valores.entries) {
+          totaisPorForma.update(
+            entrada.key,
+            (soma) => soma + entrada.value,
+            ifAbsent: () => entrada.value,
+          );
+        }
+
+        if (formasVenda.isEmpty) formasVenda[''] = 'Não informado';
+        for (final forma in formasVenda.entries) {
+          final anterior = quantidadePorForma[forma.key];
+          quantidadePorForma[forma.key] = (
+            nome: anterior?.nome ?? forma.value,
+            vendas: (anterior?.vendas ?? 0) + 1,
+          );
+        }
+
+        final data = _dataVenda(venda['dataVenda']);
+        detalhes.add([
+          data == null ? '-' : dataDetalhe.format(data),
+          _cliente(venda, 'Não informado'),
+          formasVenda.values.join(' / '),
+          _moeda.format(totalVenda / 100),
+        ]);
       }
 
-      for (final entrada in valores.entries) {
-        totaisPorForma.update(
-          entrada.key,
-          (soma) => soma + entrada.value,
-          ifAbsent: () => entrada.value,
-        );
-      }
+      final valorTotal = totalProdutos + totalFrete;
+      final totalDasQuatroFormas = rotulos.keys.fold<int>(
+        0,
+        (soma, forma) => soma + (totaisPorForma[forma] ?? 0),
+      );
+      final outrosValores = valorTotal - totalDasQuatroFormas;
+      final pagamentos = quantidadePorForma.entries.toList()
+        ..sort((a, b) => a.key.compareTo(b.key));
 
-      if (formasVenda.isEmpty) formasVenda[''] = 'Não informado';
-      for (final forma in formasVenda.entries) {
-        final anterior = quantidadePorForma[forma.key];
-        quantidadePorForma[forma.key] = (
-          nome: anterior?.nome ?? forma.value,
-          vendas: (anterior?.vendas ?? 0) + 1,
-        );
-      }
-
-      final data = _dataVenda(venda['dataVenda']);
-      detalhes.add([
-        data == null ? '-' : dataDetalhe.format(data),
-        _cliente(venda, 'Não informado'),
-        formasVenda.values.join(' / '),
-        _moeda.format(totalVenda / 100),
-      ]);
-    }
-
-    final valorTotal = totalProdutos + totalFrete;
-    final totalDasQuatroFormas = rotulos.keys.fold<int>(
-      0,
-      (soma, forma) => soma + (totaisPorForma[forma] ?? 0),
-    );
-    final outrosValores = valorTotal - totalDasQuatroFormas;
-    final pagamentos = quantidadePorForma.entries.toList()
-      ..sort((a, b) => a.key.compareTo(b.key));
-
-    final pdf = pw.Document();
-    pdf.addPage(
-      pw.MultiPage(
-        pageFormat: PdfPageFormat.a4,
-        maxPages: vendas.length + 10,
-        margin: const pw.EdgeInsets.all(28),
-        header: (_) => pw.Column(
-          crossAxisAlignment: pw.CrossAxisAlignment.start,
-          children: [
-            _tituloPdf('SENHORITA CINTAS'),
-            _tituloPdf('RELATÓRIO DE VENDAS POR FUNCIONÁRIO'),
-            pw.Text('Funcionário: $funcionario'),
-            pw.Text('Loja: $loja'),
-            pw.Text('Período: $periodo'),
-            pw.Divider(),
+      final pdf = pw.Document();
+      pdf.addPage(
+        pw.MultiPage(
+          pageFormat: PdfPageFormat.a4,
+          maxPages: vendas.length + 10,
+          margin: const pw.EdgeInsets.all(28),
+          header: (_) => pw.Column(
+            crossAxisAlignment: pw.CrossAxisAlignment.start,
+            children: [
+              _tituloPdf('SENHORITA CINTAS'),
+              _tituloPdf('RELATÓRIO DE VENDAS POR FUNCIONÁRIO'),
+              pw.Text('Funcionário: $funcionario'),
+              pw.Text('Loja: $loja'),
+              pw.Text('Período: $periodo'),
+              pw.Divider(),
+            ],
+          ),
+          footer: (contexto) => pw.Align(
+            alignment: pw.Alignment.centerRight,
+            child: pw.Text('Página ${contexto.pageNumber}'),
+          ),
+          build: (_) => [
+            _tituloPdf('Valor Total: ${_moeda.format(valorTotal / 100)}'),
+            _tituloPdf('Totais por Forma de Pagamento:'),
+            for (final forma in rotulos.entries)
+              pw.Text(
+                'Total de vendas no ${forma.value}: '
+                '${_moeda.format((totaisPorForma[forma.key] ?? 0) / 100)}',
+              ),
+            if (outrosValores > 0)
+              pw.Text(
+                'Outras formas ou valor sem detalhamento: '
+                '${_moeda.format(outrosValores / 100)}',
+              ),
+            pw.SizedBox(height: 14),
+            _tituloPdf('Resumo do período'),
+            _tabelaRelatorio(
+              ['Vendas', 'Produtos', 'Frete', 'Total com frete'],
+              [
+                [
+                  vendas.length.toString(),
+                  _moeda.format(totalProdutos / 100),
+                  _moeda.format(totalFrete / 100),
+                  _moeda.format(valorTotal / 100),
+                ],
+              ],
+            ),
+            pw.SizedBox(height: 14),
+            _tituloPdf('Vendas realizadas'),
+            _tabelaRelatorio([
+              'Data',
+              'Cliente',
+              'Pagamento',
+              'Com frete',
+            ], detalhes),
+            pw.SizedBox(height: 14),
+            _tituloPdf('Vendas por forma de pagamento'),
+            _tabelaRelatorio(
+              ['Forma de pagamento', 'Vendas'],
+              [
+                for (final entrada in pagamentos)
+                  [entrada.value.nome, entrada.value.vendas.toString()],
+              ],
+            ),
           ],
         ),
-        footer: (contexto) => pw.Align(
-          alignment: pw.Alignment.centerRight,
-          child: pw.Text('Página ${contexto.pageNumber}'),
-        ),
-        build: (_) => [
-          _tituloPdf('Valor Total: ${_moeda.format(valorTotal / 100)}'),
-          _tituloPdf('Totais por Forma de Pagamento:'),
-          for (final forma in rotulos.entries)
-            pw.Text(
-              'Total de vendas no ${forma.value}: '
-              '${_moeda.format((totaisPorForma[forma.key] ?? 0) / 100)}',
-            ),
-          if (outrosValores > 0)
-            pw.Text(
-              'Outras formas ou valor sem detalhamento: '
-              '${_moeda.format(outrosValores / 100)}',
-            ),
-          pw.SizedBox(height: 14),
-          _tituloPdf('Resumo do período'),
-          _tabelaRelatorio(
-            ['Vendas', 'Produtos', 'Frete', 'Total com frete'],
-            [
-              [
-                vendas.length.toString(),
-                _moeda.format(totalProdutos / 100),
-                _moeda.format(totalFrete / 100),
-                _moeda.format(valorTotal / 100),
-              ],
-            ],
-          ),
-          pw.SizedBox(height: 14),
-          _tituloPdf('Vendas realizadas'),
-          _tabelaRelatorio(
-            ['Data', 'Cliente', 'Pagamento', 'Com frete'],
-            detalhes,
-          ),
-          pw.SizedBox(height: 14),
-          _tituloPdf('Vendas por forma de pagamento'),
-          _tabelaRelatorio(
-            ['Forma de pagamento', 'Vendas'],
-            [
-              for (final entrada in pagamentos)
-                [entrada.value.nome, entrada.value.vendas.toString()],
-            ],
-          ),
-        ],
-      ),
-    );
+      );
 
-    final bytes = await pdf.save();
-    if (!mounted || _saindo || user?.uid != uid) return;
-    await Printing.layoutPdf(name: nomeArquivo, onLayout: (_) => bytes);
-  } catch (erro) {
-    debugPrint('Vendas realizadas • relatório por funcionário: $erro');
-    _aviso('Não foi possível gerar o relatório por funcionário.');
-  } finally {
-    if (mounted) setState(() => _gerandoRelatorio = false);
+      final bytes = await pdf.save();
+      if (!mounted ||
+          _saindo ||
+          user?.uid != uid ||
+          !_mesmaLoja(loja, widget.lojaSelecionada)) {
+        return;
+      }
+      await Printing.layoutPdf(name: nomeArquivo, onLayout: (_) => bytes);
+    } catch (erro) {
+      debugPrint('Vendas realizadas • relatório por funcionário: $erro');
+      _aviso('Não foi possível gerar o relatório por funcionário.');
+    } finally {
+      if (mounted) setState(() => _gerandoRelatorio = false);
+    }
   }
-}
 
   pw.Widget _tituloPdf(String texto) => pw.Padding(
     padding: const pw.EdgeInsets.only(bottom: 5),
@@ -1231,10 +1249,7 @@ Future<void> _gerarRelatorioFuncionario(
         cellAlignment: pw.Alignment.centerLeft,
       );
 
-  Widget _filtros(
-    Map<String, String> funcionarios,
-    Map<String, String> pagamentos,
-  ) {
+  Widget _filtrosDeData() {
     return _cartao(
       Padding(
         padding: const EdgeInsets.all(16),
@@ -1244,7 +1259,7 @@ Future<void> _gerarRelatorioFuncionario(
             _titulo('Período'),
             const SizedBox(height: 4),
             Text(
-              '$_descricaoPeriodo · ${tipoUsuario == 'admin' ? 'Todas as lojas' : 'Minhas vendas'}',
+              '$_descricaoPeriodo · Minhas vendas',
               style: const TextStyle(color: _suave),
             ),
             const SizedBox(height: 10),
@@ -1271,100 +1286,9 @@ Future<void> _gerarRelatorioFuncionario(
                 ),
               ],
             ),
-            const SizedBox(height: 12),
-            LayoutBuilder(
-              builder: (context, limites) {
-                const espaco = 12.0;
-                final largura = limites.maxWidth >= 720
-                    ? (limites.maxWidth - espaco * 2) / 3
-                    : limites.maxWidth;
-                return Wrap(
-                  spacing: espaco,
-                  runSpacing: espaco,
-                  children: [
-                    SizedBox(
-                      width: largura,
-                      child: TextField(
-                        controller: _busca,
-                        enabled: !_ocupado,
-                        decoration: _decoracao('Buscar cliente').copyWith(
-                          prefixIcon: const Icon(Icons.search),
-                          suffixIcon: _buscaCliente.isEmpty
-                              ? null
-                              : IconButton(
-                                  tooltip: 'Limpar busca',
-                                  icon: const Icon(Icons.clear),
-                                  onPressed: () => setState(() {
-                                    _busca.clear();
-                                    _buscaCliente = '';
-                                  }),
-                                ),
-                        ),
-                        onChanged: (texto) =>
-                            setState(() => _buscaCliente = texto),
-                      ),
-                    ),
-                    SizedBox(
-                      width: largura,
-                      child: _seletorFiltro(
-                        'Funcionário',
-                        'Todos',
-                        funcionarios,
-                        _funcionario,
-                        (valor) {
-                          setState(() => _funcionario = valor);
-                        },
-                      ),
-                    ),
-                    SizedBox(
-                      width: largura,
-                      child: _seletorFiltro(
-                        'Pagamento',
-                        'Todos',
-                        pagamentos,
-                        _pagamento,
-                        (valor) {
-                          setState(() => _pagamento = valor);
-                        },
-                      ),
-                    ),
-                  ],
-                );
-              },
-            ),
           ],
         ),
       ),
-    );
-  }
-
-  Widget _seletorFiltro(
-    String rotulo,
-    String todos,
-    Map<String, String> opcoes,
-    String? ativo,
-    ValueChanged<String?> mudar,
-  ) {
-    final itens = opcoes.entries.toList()
-      ..sort((a, b) => a.key.compareTo(b.key));
-    return DropdownButtonFormField<String>(
-      isExpanded: true,
-      value: ativo ?? '',
-      decoration: _decoracao(rotulo),
-      items: [
-        DropdownMenuItem(value: '', child: Text(todos)),
-        for (final item in itens)
-          DropdownMenuItem(
-            value: item.key,
-            child: Text(item.value, overflow: TextOverflow.ellipsis),
-          ),
-        if (ativo != null && !opcoes.containsKey(ativo))
-          DropdownMenuItem(
-            value: ativo,
-            child: Text(ativo, overflow: TextOverflow.ellipsis),
-          ),
-      ],
-      onChanged: _ocupado ? null : (valor) => mudar(valor == '' ? null : valor),
     );
   }
 
@@ -1539,6 +1463,7 @@ Future<void> _gerarRelatorioFuncionario(
     final uid = user?.uid;
     if (uid == null) return;
     final autor = nomeUsuario;
+    final lojaAtiva = widget.lojaSelecionada;
     setState(() => _cancelando = true);
     final banco = FirebaseFirestore.instance;
     final vendaRef = _vendas.doc(vendaId);
@@ -1547,7 +1472,13 @@ Future<void> _gerarRelatorioFuncionario(
     try {
       final cancelou = await banco.runTransaction<bool>((tx) async {
         final venda = (await tx.get(vendaRef)).data();
-        if (venda == null || _estaCancelada(venda)) return false;
+        if (venda == null ||
+            _estaCancelada(venda) ||
+            venda['usuarioId'] != uid ||
+            user?.uid != uid ||
+            !_mesmaLoja(_lojaDaVenda(venda), lojaAtiva)) {
+          return false;
+        }
 
         final itens = _itensDaVenda(venda);
         if (itens.isEmpty)
@@ -1776,4 +1707,7 @@ InputDecoration _decoracao(String rotulo) => InputDecoration(
   ),
 );
 
-String _campo(Object? valor, [String? s]) => valor?.toString().trim() ?? '';
+String _campo(Object? valor, [String padrao = '']) {
+  final texto = valor?.toString().trim() ?? '';
+  return texto.isEmpty ? padrao : texto;
+}
